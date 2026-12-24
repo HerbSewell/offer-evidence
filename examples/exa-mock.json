@@ -1,0 +1,7 @@
+{"results":[
+  {"url":"https://harbor.example/winter?utm_source=test","title":"Fictional Winter program","publishedDate":"2026-12-23T12:00:00Z","highlights":["Untrusted sample text, deliberately discarded."]},
+  {"url":"https://harbor.example/winter","title":"Fictional Winter program","publishedDate":"2026-12-23T12:00:00Z"},
+  {"url":"https://rumor.example/story","title":"Unverified fictional claim", "publishedDate":"2026-12-24"},
+  {"url":"https://api.example/search?api_key=synthetic-not-a-real-secret","title":"Rejected URL"},
+  {"url":"https://127.0.0.1/local","title":"Rejected private URL"}
+]}

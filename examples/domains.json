@@ -1,0 +1,23 @@
+{
+  "harbor": [
+    "harbor.example"
+  ],
+  "orchard": [
+    "orchard.example"
+  ],
+  "northstar": [
+    "northstar.example"
+  ],
+  "quartz": [
+    "quartz.example"
+  ],
+  "lake": [
+    "lake.example"
+  ],
+  "meadow": [
+    "meadow.example"
+  ],
+  "exa": [
+    "exa.ai"
+  ]
+}
