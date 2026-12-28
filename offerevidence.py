@@ -501,6 +501,12 @@ def exa_search_once(payload: dict, key: str, *, opener: Any = None) -> Any:
             return strict_json(data)
     except urllib.error.HTTPError as error:
         code = error.code
+        # HTTPError is also a response stream. Close it without reading the
+        # provider body or letting cleanup failures expose an upstream reason.
+        try:
+            error.close()
+        except Exception:
+            raise EvidenceError(f"Exa HTTP {code} response cleanup failed — no retry") from None
         if code == 402:
             raise EvidenceError("Exa credit/budget exhausted or inaccessible (402); no retry") from None
         raise EvidenceError(f"Exa HTTP {code} — no retry") from None
