@@ -78,6 +78,14 @@ def clean_slug(value: Any) -> str:
         raise EvidenceError("provider and offer keys must be lowercase safe slugs")
     return value
 
+def clean_scope(value: Any) -> str | None:
+    """A curator's explicit, exact applicability key; absent means unknown."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or not SLUG.fullmatch(value) or value in {"unknown", "unspecified", "mixed"}:
+        raise EvidenceError("scope must be an explicit safe slug or absent")
+    return value
+
 def canonical_url(raw: Any) -> str:
     """Normalize public HTTPS evidence URLs without dropping offer-specific query keys.
 
@@ -86,7 +94,7 @@ def canonical_url(raw: Any) -> str:
     """
     if not isinstance(raw, str) or not (1 <= len(raw) <= 2048):
         raise EvidenceError("invalid URL")
-    if any(ord(c) < 32 or ord(c) == 127 for c in raw):
+    if any(ord(c) < 32 or ord(c) == 127 or 0xD800 <= ord(c) <= 0xDFFF for c in raw):
         raise EvidenceError("invalid URL")
     try:
         p = urllib.parse.urlsplit(raw)
@@ -132,7 +140,7 @@ def canonical_url(raw: Any) -> str:
 def bounded_text(x: Any, limit: int, label: str) -> str:
     if not isinstance(x, str) or not 1 <= len(x) <= limit:
         raise EvidenceError("invalid " + label)
-    if any(unicodedata.category(c) in ("Cc", "Cf") and c != "\t" for c in x):
+    if any(unicodedata.category(c) in ("Cc", "Cf", "Cs") and c != "\t" for c in x):
         raise EvidenceError("invalid " + label)
     return x
 
@@ -174,8 +182,9 @@ def normalize_facts(raw: Any) -> dict[str, Any]:
     return result
 
 def normalize_record(raw: Any) -> dict[str, Any]:
-    if not isinstance(raw, dict) or set(raw) - {"provider", "offer", "source", "facts"}:
+    if not isinstance(raw, dict) or set(raw) - {"provider", "offer", "scope", "source", "facts"}:
         raise EvidenceError("invalid evidence record shape")
+    scope = clean_scope(raw.get("scope"))
     s = raw.get("source")
     if not isinstance(s, dict) or set(s) - {"url", "kind", "observed_at", "published_at", "observer", "review_note"}:
         raise EvidenceError("invalid source shape")
@@ -188,6 +197,7 @@ def normalize_record(raw: Any) -> dict[str, Any]:
     return {
         "provider": clean_slug(raw.get("provider")),
         "offer": clean_slug(raw.get("offer")),
+        **({"scope": scope} if scope is not None else {}),
         "source": {
             "url": canonical_url(s.get("url")), "kind": s["kind"],
             "observer": s["observer"], "observed_at": iso(obs),
@@ -225,14 +235,14 @@ def source_class(row: dict, domains: dict[str, list[str]]) -> str:
     return "unverified_discovery"
 
 def consolidate(rows: list[dict], domains: dict[str, list[str]], as_of: dt.datetime,
-                user_seen: dict[tuple[str, str], dt.datetime] | None = None) -> list[dict]:
+                user_seen: dict[tuple[str, ...], dt.datetime] | None = None) -> list[dict]:
     """As-of audit. Do not retroactively use findings first observed after the cutoff."""
     user_seen = user_seen or {}
     records = [normalize_record(r) for r in rows]
-    groups: dict[tuple[str, str], list[dict]] = {}
+    groups: dict[tuple[str, str, str | None], list[dict]] = {}
     for row in records:
         if parse_time(row["source"]["observed_at"]) <= as_of:
-            groups.setdefault((row["provider"], row["offer"]), []).append(row)
+            groups.setdefault((row["provider"], row["offer"], row.get("scope")), []).append(row)
     result: list[dict] = []
     for key, group in groups.items():
         # Deduplicate identical records; repeated citations do not strengthen proof.
@@ -270,19 +280,36 @@ def consolidate(rows: list[dict], domains: dict[str, list[str]], as_of: dt.datet
             # A newer source explicitly marked unknown should remain unknown rather than
             # overriding a conflicting independent source while silently claiming certainty.
         missing = [f for f in REQUIRED_FIELDS if f not in values]
+        unscoped_observations = None
         starts = parse_time(values["starts_at"]) if "starts_at" in values else None
         ends = parse_time(values["ends_at"]) if "ends_at" in values else None
         if values.get("claim_window") == "dated" and ends is None:
             missing.append("ends_at")
-        if values.get("claim_window") == "ongoing" and ends is not None:
+        # No exact applicability key: different partial observations must not
+        # become one asserted offer, even when it would be incomplete or negative.
+        # A single current reviewed observation may still establish all known terms.
+        scope_hold = key[2] is None and bool(values) and not any(
+            all(r["facts"].get(field) == value for field, value in values.items()) for r in frozen)
+        # Keep direct same-field conflicts. A compound temporal conflict requires
+        # common applicability, or an actually inconsistent individual observation.
+        if (values.get("claim_window") == "ongoing" and ends is not None
+                and (not scope_hold or any(r["facts"].get("claim_window") == "ongoing"
+                                           and "ends_at" in r["facts"] for r in frozen))):
             conflicts["claim_window"] = [{"value": "ongoing", "source": "contradicts explicit dated end"}]
-        if starts and ends and starts >= ends:
+        if not scope_hold and starts and ends and starts >= ends:
             conflicts["timeline"] = [{"value": {"start": iso(starts), "end": iso(ends)},
                                       "source": "incompatible primary source fields"}]
+        if scope_hold:
+            missing.append("scope")
+            unscoped_observations = [{"source": r["source"], "facts": r["facts"]} for r in frozen]
+            values, proof = {}, {}
+            starts = ends = None
         if not prim:
             status = "UNVERIFIED"
         elif conflicts:
             status = "CONFLICT"
+        elif scope_hold:
+            status = "NEEDS_EVIDENCE"
         elif ends is not None and ends <= as_of:
             status = "EXPIRED"
         elif starts is not None and starts > as_of:
@@ -302,7 +329,7 @@ def consolidate(rows: list[dict], domains: dict[str, list[str]], as_of: dt.datet
             status = "FREE_CANDIDATE"
         scout_times = [parse_time(r["source"]["observed_at"]) for r in group if r["source"]["observer"] == "scout"]
         user_times = [parse_time(r["source"]["observed_at"]) for r in group if r["source"]["observer"] == "user"]
-        supplied_user = user_seen.get(key)
+        supplied_user = user_seen.get(key if key[2] is not None else key[:2])
         if supplied_user is not None and supplied_user <= as_of:
             user_times.append(supplied_user)
         first_s = min(scout_times) if scout_times else None
@@ -312,20 +339,26 @@ def consolidate(rows: list[dict], domains: dict[str, list[str]], as_of: dt.datet
             "first_recorded_observation": iso(min([parse_time(group[0]["source"]["observed_at"])] + user_times)),
             "first_scout_observed": iso(first_s) if first_s else None,
             "first_user_observed": iso(first_u) if first_u else None,
-            "lead_seconds": (first_u - first_s).total_seconds() if first_s is not None and first_u is not None else None,
+            # Raw group observation times remain visible. An unresolved applicability
+            # union is not a verified scout-versus-user lead for the same offer.
+            "lead_seconds": (first_u - first_s).total_seconds()
+                            if not scope_hold and first_s is not None and first_u is not None else None,
             "comparison": ("scout_before_user" if first_s < first_u else
                            "scout_after_user" if first_s > first_u else "same_time")
-                           if first_s and first_u else "unknown_not_a_miss",
+                           if not scope_hold and first_s and first_u else "unknown_not_a_miss",
+            **({"scope_comparability": "unresolved"} if scope_hold else {}),
         }
         result.append({
             "provider": key[0], "offer": key[1], "status": status,
+            **({"scope": key[2]} if key[2] is not None else {}),
             "as_of": iso(as_of), "facts": values, "missing_fields": missing,
             "conflicts": conflicts, "proof_by_field": proof,
+            **({"unscoped_observations": unscoped_observations} if unscoped_observations is not None else {}),
             "sources": [{**r["source"], "classification": source_class(r, domains)} for r in group],
             "timing": timing, "expiry_known": ends is not None,
         })
     return sorted(result, key=lambda x: (ORDER[x["status"]], x["facts"].get("ends_at", "9999"),
-                                          x["provider"], x["offer"]))
+                                          x["provider"], x["offer"], x.get("scope", "")))
 
 def strict_json(data: Any) -> Any:
     def pairs(items: list[tuple]) -> dict:
@@ -355,14 +388,16 @@ def load_jsonl(path: Path) -> list[dict]:
                 raise EvidenceError("record limit exceeded")
     return result
 
-def load_user_seen(path: Path | None) -> dict[tuple[str, str], dt.datetime]:
+def load_user_seen(path: Path | None) -> dict[tuple[str, ...], dt.datetime]:
     out = {}
     if path is None:
         return out
     for r in load_jsonl(path):
-        if not isinstance(r, dict) or set(r) != {"provider", "offer", "first_observed"}:
+        if (not isinstance(r, dict) or not {"provider", "offer", "first_observed"} <= set(r)
+                or set(r) - {"provider", "offer", "first_observed", "scope"}):
             raise EvidenceError("invalid user observation record")
-        key = clean_slug(r["provider"]), clean_slug(r["offer"])
+        scope = clean_scope(r.get("scope"))
+        key = (clean_slug(r["provider"]), clean_slug(r["offer"])) + ((scope,) if scope is not None else ())
         value = parse_time(r["first_observed"])
         out[key] = min(out[key], value) if key in out else value
     return out
@@ -375,6 +410,7 @@ def normalize_exa_results(raw: Any, observed: dt.datetime, *, max_results: int =
     if len(raw["results"]) > max_results:
         raise EvidenceError("Exa response exceeds requested result cap")
     seen: dict[str, dict] = {}
+    titles: dict[str, set[str]] = {}
     allowed = set(domains or [])
     for item in raw["results"]:
         if not isinstance(item, dict):
@@ -389,9 +425,11 @@ def normalize_exa_results(raw: Any, observed: dt.datetime, *, max_results: int =
         if secret and (secret in url or secret in str(item.get("url", ""))):
             continue
         title = item.get("title")
-        title = title if isinstance(title, str) and len(title) <= 300 and not any(unicodedata.category(c) in ("Cc", "Cf") for c in title) else None
+        title = title if isinstance(title, str) and len(title) <= 300 and not any(unicodedata.category(c) in ("Cc", "Cf", "Cs") for c in title) else None
         if secret and title and secret in title:
             title = None
+        if title is not None:
+            titles.setdefault(url, set()).add(title)
         pub = item.get("publishedDate")
         try:
             pubtime = parse_time(pub)
@@ -408,6 +446,9 @@ def normalize_exa_results(raw: Any, observed: dt.datetime, *, max_results: int =
             seen[url] = row
         elif seen[url]["search_supplied_published_at"] != row["search_supplied_published_at"]:
             seen[url]["search_supplied_published_at"] = None
+    for u, row in seen.items():
+        candidates = titles.get(u, set())
+        row["title"] = next(iter(candidates)) if len(candidates) == 1 else None
     return [seen[u] for u in sorted(seen)]
 
 def exa_payload(query: str, start: str | None, end: str | None,
@@ -460,6 +501,12 @@ def exa_search_once(payload: dict, key: str, *, opener: Any = None) -> Any:
             return strict_json(data)
     except urllib.error.HTTPError as error:
         code = error.code
+        # HTTPError is also a response stream. Close it without reading the
+        # provider body or letting cleanup failures expose an upstream reason.
+        try:
+            error.close()
+        except Exception:
+            raise EvidenceError(f"Exa HTTP {code} response cleanup failed — no retry") from None
         if code == 402:
             raise EvidenceError("Exa credit/budget exhausted or inaccessible (402); no retry") from None
         raise EvidenceError(f"Exa HTTP {code} — no retry") from None
@@ -483,8 +530,14 @@ def cost_receipt(raw: Any) -> dict:
             "provider_notices_present": bool(raw.get("notices")) if isinstance(raw, dict) else None}
 
 def write_jsonl(rows: Iterable[dict]) -> None:
-    for row in rows:
-        print(json.dumps(row, ensure_ascii=False, sort_keys=True))
+    lines = [json.dumps(row, ensure_ascii=False, sort_keys=True) for row in rows]
+    try:
+        for line in lines:
+            line.encode("utf-8", "strict")
+    except UnicodeError:
+        raise EvidenceError("invalid Unicode scalar in JSONL output") from None
+    for line in lines:
+        print(line)
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -521,8 +574,13 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 for r in data:
                     fact = r["facts"]
-                    print(f'{r["status"]:<18} {r["provider"]}/{r["offer"]}  {fact.get("benefit", "unverified benefit")}')
-                    print(f'  expiry={fact.get("ends_at", "not established")}  first-scout={r["timing"]["first_scout_observed"] or "unknown"}')
+                    scoped_offer = f'{r["provider"]}/{r["offer"]}'
+                    if "scope" in r:
+                        scoped_offer += f' [{r["scope"]}]'
+                    print(f'{r["status"]:<18} {scoped_offer}  {fact.get("benefit", "unverified benefit")}')
+                    timing_scope = ("  scope-timing=unresolved (group timestamps only)"
+                                    if r["timing"].get("scope_comparability") == "unresolved" else "")
+                    print(f'  expiry={fact.get("ends_at", "not established")}  first-scout={r["timing"]["first_scout_observed"] or "unknown"}{timing_scope}')
                     if r["missing_fields"]:
                         print("  missing=" + ", ".join(r["missing_fields"]))
                     if r["conflicts"]:
