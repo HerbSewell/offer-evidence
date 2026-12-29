@@ -610,4 +610,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
 if __name__ == "__main__":
+    # Machine-readable output is UTF-8, even on redirected legacy-codepage pipes.
+    # Do not reconfigure stdout for library callers or in-process tests.
+    sys.stdout.reconfigure(encoding="utf-8", errors="strict")
     raise SystemExit(main())
