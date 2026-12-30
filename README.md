@@ -7,6 +7,7 @@ A search result is a lead, not an offer. A provider's announcement may be accura
 ## Quick start
 
 Python 3.10+; standard library only. No install, credentials, or network required.
+CLI stdout is UTF-8 (including redirected output on legacy-codepage systems).
 
 ```sh
 git clone https://github.com/HerbSewell/offer-evidence.git
